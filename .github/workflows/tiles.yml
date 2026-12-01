@@ -1,0 +1,70 @@
+name: Build and publish tiles
+
+on:
+  schedule:
+    - cron: '23 4 3 * *' # monthly, 3rd day 04:23 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['build/**', 'site/**', '.github/workflows/tiles.yml']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tiles
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node --test build/build-tiles.test.mjs
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+      - name: Download Netherlands extract (Geofabrik)
+        run: curl -sSfL --retry 3 -o nl.osm.pbf https://download.geofabrik.de/europe/netherlands-latest.osm.pbf
+      - name: Filter roads, cycle paths and rail
+        run: |
+          osmium tags-filter nl.osm.pbf \
+            w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street,road,track,cycleway,service,path,footway \
+            w/railway=rail,light_rail,tram \
+            -o roads.osm.pbf
+          osmium cat roads.osm.pbf -f opl,add_metadata=false -o roads.opl
+          ls -lh nl.osm.pbf roads.osm.pbf roads.opl
+      - name: Build tiles
+        run: |
+          TS=$(osmium fileinfo -g header.option.osmosis_replication_timestamp nl.osm.pbf || true)
+          rm -f nl.osm.pbf roads.osm.pbf
+          node --max-old-space-size=12000 build/build-tiles.mjs roads.opl site "$TS"
+          du -sh site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
